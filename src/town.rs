@@ -159,8 +159,10 @@ impl Town {
         self.view = None;
     }
 
-    /// `fresh` blocks fall into place as `age` goes by.
-    pub fn draw(&mut self, pa: &Painter, ground: f32, bricks: u32, fresh: u32, hour: u32, age: f32) {
+    /// `fresh` blocks fall into place as `age` goes by. With `rise` the whole
+    /// town grows out of the ground first, from left to right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, pa: &Painter, ground: f32, bricks: u32, fresh: u32, hour: u32, age: f32, rise: bool) {
         let (last, built) = self.current(bricks as usize);
         let town = self.view.unwrap_or(last).min(last);
         let (built, fresh) = if town == last { (built, (fresh as usize).min(built)) } else { (usize::MAX, 0) };
@@ -190,11 +192,13 @@ impl Town {
             for (i, b) in blocks[..count].iter().enumerate().filter(|(_, b)| b.back == back) {
                 let late = (i + fresh).saturating_sub(count);
                 let k = if i + fresh >= count { ((age - 0.45 - late as f32 * pace) / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+                let up = if rise { ((age - 0.012 * b.x as f32 - 0.02 * b.y as f32) / 0.22).clamp(0.0, 1.0) } else { 1.0 };
+                let k = k * up;
                 if k <= 0.0 {
                     continue;
                 }
                 let x = (b.x as f32 + 0.5) * T;
-                let y = ground - (b.y as f32 + 0.5) * T - (1.0 - k) * (1.0 - k) * 90.0;
+                let y = ground - (b.y as f32 + 0.5) * T - if up < 1.0 { 0.0 } else { (1.0 - k) * (1.0 - k) * 90.0 };
                 let seed = b.x * 31 + b.y * 17 + town * 7;
                 let on = (seed * 2654435761 >> 7) % 10 < lit;
                 let color = match b.kind {
@@ -213,10 +217,11 @@ impl Town {
                         pa.circle(x, y, r, alpha(glow, 0.13 * k));
                     }
                 }
-                pa.tile(x, y, T * 1.02, alpha(color, k), 0.0);
+                pa.tile(x, y, T * 1.02 * up, alpha(color, k), 0.0);
             }
         }
-        pa.rrect(Rect::new(0.0, ground, W, 7.0), 3.5, th.panel);
+        let road = if rise { (age / 0.4).min(1.0) } else { 1.0 };
+        pa.rrect(Rect::new(W / 2.0 * (1.0 - road), ground, W * road, 7.0), 3.5, th.panel);
         if last > 0 {
             // One dot for each town, the shown one brighter.
             let dots = (last + 1).min(12);

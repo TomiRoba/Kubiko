@@ -12,8 +12,6 @@ use crate::town::Town;
 use crate::update::{self, State, Updater};
 use macroquad::prelude::*;
 
-const NAME: &str = "KUBIKO";
-
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Home,
@@ -185,6 +183,8 @@ pub struct App {
     screen_age: f32,
     /// Seconds into the start animation; `None` once it is over.
     splash: Option<f32>,
+    /// The start animation has already put the logo in its place.
+    logo_set: bool,
     modal_age: f32,
     deal_age: f32,
     shown_score: f32,
@@ -243,6 +243,7 @@ impl App {
             age: 0.0,
             screen_age: 0.0,
             splash: Some(0.0),
+            logo_set: false,
             modal_age: 0.0,
             deal_age: 0.0,
             shown_score: 0.0,
@@ -313,6 +314,7 @@ impl App {
             self.town.reset_view();
         }
         self.hour = platform::hour();
+        self.logo_set = false;
         self.screen = screen;
         self.screen_age = 0.0;
         self.modal = Modal::None;
@@ -476,8 +478,12 @@ impl App {
         self.painter.background();
         if let Some(t) = self.splash {
             let t = t + dt;
-            splash::draw(&self.painter, t);
-            self.splash = (t < splash::LENGTH && tap.is_none()).then_some(t);
+            splash::draw(&self.painter, t, self.age);
+            if t >= splash::LANDING && t - dt < splash::LANDING {
+                self.audio.clear(2, self.settings.sounds * 0.6);
+            }
+            self.logo_set = t >= splash::LENGTH;
+            self.splash = (!self.logo_set && tap.is_none()).then_some(t);
             self.screen_age = 0.0;
             return;
         }
@@ -563,17 +569,11 @@ impl App {
         }
     }
 
-    fn logo(&self, y: f32) {
-        let letters: Vec<char> = NAME.chars().collect();
-        let step = 54.0;
-        let x0 = W / 2.0 - step * (letters.len() as f32 - 1.0) / 2.0;
-        for (i, ch) in letters.iter().enumerate() {
-            let k = ease_back((self.screen_age - i as f32 * 0.06) / 0.4);
-            let bob = (self.age * 2.2 + i as f32 * 0.7).sin() * 3.0;
-            let x = x0 + i as f32 * step;
-            let y = y + bob - (1.0 - k) * 40.0;
-            self.painter.tile(x, y, 52.0 * k, self.painter.theme.blocks[i % 6], 0.0);
-            self.painter.text(&ch.to_string(), x, y - 2.0, 32.0, WHITE, k, 50.0);
+    fn logo(&self) {
+        for i in 0..6 {
+            let k = if self.logo_set { 1.0 } else { ease_back((self.screen_age - i as f32 * 0.06) / 0.4) };
+            let at = splash::home(i, self.painter.view.h, self.age) - vec2(0.0, (1.0 - k) * 40.0);
+            splash::letter(&self.painter, i, at, k);
         }
     }
 
@@ -587,13 +587,13 @@ impl App {
             let fi = i as f32;
             let y = (fi * 137.0 + self.age * (14.0 + fi % 4.0 * 6.0)) % (h + 80.0) - 40.0;
             let x = (fi * 83.0 + 30.0) % W;
-            let c = alpha(self.painter.theme.blocks[i % 6], 0.12);
+            let c = alpha(self.painter.theme.blocks[i % 6], 0.12 * (self.screen_age / 0.5).min(1.0));
             self.painter.tile(x, y, 24.0 + fi % 3.0 * 12.0, c, self.age * 0.2 + fi);
         }
-        self.logo(h * 0.14);
+        self.logo();
         let ground = h * 0.51;
         let fresh = self.bricks.saturating_sub(self.seen_bricks);
-        self.town.draw(&self.painter, ground, self.bricks, fresh, self.hour, self.screen_age);
+        self.town.draw(&self.painter, ground, self.bricks, fresh, self.hour, self.screen_age, self.logo_set);
         if self.bricks < 8 {
             self.painter.text(t.town_hint, W / 2.0, ground - 90.0, 16.0, self.painter.theme.muted, 1.0, 360.0);
         }
