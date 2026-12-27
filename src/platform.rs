@@ -61,6 +61,11 @@ mod imp {
         }
     }
 
+    /// The hour of the day where the player is.
+    pub fn hour() -> u32 {
+        string("hour").parse().unwrap_or(12)
+    }
+
     /// The launcher icon follows once the game leaves the screen.
     pub fn set_icon(theme: usize) {
         unsafe {
@@ -88,7 +93,8 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     extern "C" {
-        /// Copies the save (0) or the locale (1) if it fits; returns its length.
+        /// Copies the save (0), the locale (1) or the hour (2) if it fits;
+        /// returns its length.
         fn kubiko_read(what: u32, to: *mut u8, room: usize) -> usize;
         fn kubiko_store(text: *const u8, len: usize);
         fn kubiko_vibrate(ms: u32);
@@ -102,7 +108,7 @@ mod imp {
     }
 
     fn read(what: u32) -> String {
-        let mut bytes = vec![0; 16 * 1024];
+        let mut bytes = vec![0; 256 * 1024];
         let len = unsafe { kubiko_read(what, bytes.as_mut_ptr(), bytes.len()) };
         bytes.truncate(len);
         String::from_utf8(bytes).unwrap_or_default()
@@ -114,6 +120,11 @@ mod imp {
 
     pub fn locale() -> String {
         read(1)
+    }
+
+    /// The hour of the day where the player is.
+    pub fn hour() -> u32 {
+        read(2).parse().unwrap_or(12)
     }
 
     pub fn store(text: &str) {
@@ -154,6 +165,23 @@ mod imp {
     pub fn vibrate(_ms: u32) {}
 
     pub fn to_background() {}
+
+    /// The hour of the day where the player is.
+    #[cfg(windows)]
+    pub fn hour() -> u32 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(time: *mut [u16; 8]);
+        }
+        let mut time = [0; 8];
+        unsafe { GetLocalTime(&mut time) };
+        time[4].into()
+    }
+
+    #[cfg(not(windows))]
+    pub fn hour() -> u32 {
+        (macroquad::miniquad::date::now() / 3600.0) as u32 % 24
+    }
 
     pub const CAN_UPDATE: bool = cfg!(windows);
 
@@ -307,7 +335,7 @@ mod imp {
     }
 }
 
-pub use imp::{download, install, locale, set_icon, startup_icon, to_background, vibrate, CAN_UPDATE};
+pub use imp::{download, hour, install, locale, set_icon, startup_icon, to_background, vibrate, CAN_UPDATE};
 
 pub fn update_file(attempt: u32) -> Option<PathBuf> {
     let dir = imp::data_dir()?.join("update");

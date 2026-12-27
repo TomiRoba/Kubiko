@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod big;
 mod draw;
 pub mod game;
 mod i18n;
@@ -7,6 +8,7 @@ mod platform;
 mod record;
 mod settings;
 mod splash;
+mod town;
 mod update;
 
 use macroquad::prelude::*;

@@ -113,23 +113,32 @@ const kubikoTelegram = (() => {
   const KEY = telegram?.user.id ? "kubiko-" + telegram.user.id : "kubiko";  // accounts share a phone
   const COLORS = {{COLORS}}, BOTTOMS = {{BOTTOMS}}, ICONS = {{ICONS}};
   let memory = "";  // the save, when the browser keeps none for us
-  const best = (text) => Number(/^best=(\d+)/m.exec(text)?.[1] ?? 0);
-  const withBest = (text, n) => n > best(text) ? text.replace(/^best=.*$/m, "best=" + n) : text;
-  let cloudBest = 0, cloudTimer = 0;
+  // Records and the town never shrink, whichever device wrote last.
+  const GROW = ["best", "best10", "bricks"];
+  const value = (text, key) => Number(new RegExp("^" + key + "=(\\d+)", "m").exec(text)?.[1] ?? 0);
+  const records = (text) => GROW.map((key) => value(text, key));
+  const withRecords = (text, other) => GROW.reduce((all, key, i) => {
+    if (!(other[i] > value(all, key))) return all;
+    const line = key + "=" + other[i], old = new RegExp("^" + key + "=.*$", "m");
+    return old.test(all) ? all.replace(old, line) : all && all + line + "\n";
+  }, text);
+  let cloudRecords = [0, 0, 0], cloudTimer = 0;
   // Telegram's copy is "time, line break, save": it brings the game to the player's other devices.
   const toCloud = () => {
     if (!cloudTimer) return;
     clearTimeout(cloudTimer);
     cloudTimer = 0;
-    telegram.ask("saveStorageValue", { key: "save", value: Date.now() + "\n" + withBest(memory, cloudBest) }, 5000);
+    // A value holds 4096 characters: the moves to take back stay on the device.
+    const text = withRecords(memory, cloudRecords).replace(/^past.*\n/gm, "");
+    telegram.ask("saveStorageValue", { key: "save", value: Date.now() + "\n" + text }, 5000);
   };
   const fromCloud = (value) => {
     if (!value) return;
     const cut = value.indexOf("\n"), time = Number(value.slice(0, cut)), text = value.slice(cut + 1);
-    cloudBest = best(text);
+    cloudRecords = records(text);
     let mine = 0;
     try { mine = Number(localStorage.getItem(KEY + "-time")); } catch { }
-    memory = time > mine ? withBest(text, best(saved())) : withBest(saved(), cloudBest);
+    memory = time > mine ? withRecords(text, records(saved())) : withRecords(saved(), cloudRecords);
     try { localStorage.setItem(KEY, memory); } catch { }
   };
   const saved = () => { try { return localStorage.getItem(KEY) ?? memory; } catch { return memory; } };
@@ -138,7 +147,7 @@ const kubikoTelegram = (() => {
     name: "kubiko", version: 1,
     register_plugin(to) {
       to.env.kubiko_read = (what, at, room) => {
-        const text = new TextEncoder().encode(what === 0 ? saved() : telegram?.user.language_code || navigator.language || "");
+        const text = new TextEncoder().encode(what === 0 ? saved() : what === 2 ? String(new Date().getHours()) : telegram?.user.language_code || navigator.language || "");
         if (text.length > room) return 0;
         bytes(at, text.length).set(text);
         return text.length;

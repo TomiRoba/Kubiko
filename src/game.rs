@@ -1,9 +1,22 @@
 //! Pure game rules: no rendering, no platform code.
 
+use crate::big::{self, Wide};
 use std::sync::OnceLock;
 
+/// Side of the classic board; the rules below that say `N` are only for it.
 pub const N: usize = 8;
+/// Side of the largest board.
+pub const MAX: usize = big::SIDE;
 pub const COLORS: u8 = 6;
+/// Added to the color of a cell that carries a bomb.
+pub const BOMB: u8 = 8;
+/// Lines that fill the salute.
+pub const CHARGE: u32 = 12;
+
+/// The color of a board cell, 1..=COLORS.
+pub fn color_of(cell: u8) -> u8 {
+    cell & 7
+}
 
 pub type Cells = &'static [(u8, u8)];
 
@@ -43,6 +56,8 @@ pub struct Piece {
     pub shape: usize,
     /// 1..=COLORS
     pub color: u8,
+    /// Which of its cells carries a bomb.
+    pub bomb: Option<u8>,
 }
 
 impl Piece {
@@ -59,7 +74,7 @@ impl Piece {
 }
 
 /// Shapes that look alike share a family; a tray never repeats one.
-const FAMILY: [u8; SHAPES.len()] = [
+pub const FAMILY: [u8; SHAPES.len()] = [
     0, // single
     1, 1, 1, 1, // short lines
     2, 2, 2, 2, // small corners
@@ -117,10 +132,6 @@ fn clear_full(m: Mask) -> Mask {
         }
     }
     m & !kill
-}
-
-pub fn fits_anywhere(m: Mask, shape: usize) -> bool {
-    (0..N).any(|y| (0..N).any(|x| shape_mask(shape, x, y).is_some_and(|s| s & m == 0)))
 }
 
 /// Every board mask each shape can occupy.
@@ -270,6 +281,8 @@ pub struct Move {
     pub gained: u32,
     pub perfect: bool,
     pub dealt: bool,
+    /// Where the bomb was that took the whole board.
+    pub bomb: Option<(usize, usize)>,
 }
 
 // Tuned with the `Quick` player in the tests below.
@@ -291,28 +304,41 @@ const RUNS: i32 = 4;
 /// How far off a player's judgement is in those playthroughs.
 const SLIP: u32 = 20;
 
+/// One tray in so many brings a bomb.
+const BOMBS: u32 = 8;
+
 #[derive(Clone)]
 pub struct Game {
-    pub board: [[u8; N]; N],
+    /// Side of the board: 8, where nobody can lose, or 10.
+    pub size: usize,
+    /// Only the first `size` rows and columns are used.
+    pub board: [[u8; MAX]; MAX],
     pub tray: [Option<Piece>; 3],
     pub score: u32,
     pub combo: u32,
     /// Moves since the last cleared line; the combo survives four misses, long
     /// enough to build up for the next big clear.
     pub misses: u32,
+    /// Lines collected for the salute, up to `CHARGE`.
+    pub charge: u32,
+    /// All lines cleared in this game: the bricks it gave to the town.
+    pub cleared: u32,
     pub rng: Rng,
     /// Recently dealt shapes, so the next trays look different. Not saved.
     recent: Vec<usize>,
 }
 
 impl Game {
-    pub fn new(seed: u64) -> Self {
+    pub fn new(size: usize, seed: u64) -> Self {
         let mut g = Game {
-            board: [[0; N]; N],
+            size,
+            board: [[0; MAX]; MAX],
             tray: [None; 3],
             score: 0,
             combo: 0,
             misses: 0,
+            charge: 0,
+            cleared: 0,
             rng: Rng(seed | 1),
             recent: Vec::new(),
         };
@@ -320,28 +346,54 @@ impl Game {
         g
     }
 
+    /// Every cell as `(x, y)`, row by row.
+    pub fn cells(&self) -> impl Iterator<Item = (usize, usize)> {
+        let n = self.size;
+        (0..n * n).map(move |i| (i % n, i / n))
+    }
+
+    /// The board as bits, `y * size + x`.
+    fn wide(&self) -> Wide {
+        self.cells().enumerate().filter(|&(_, (x, y))| self.board[y][x] != 0).fold(0, |m, (i, _)| m | 1 << i)
+    }
+
+    /// The same for the classic board.
     pub fn mask(&self) -> Mask {
-        let mut m = 0;
-        for y in 0..N {
-            for x in 0..N {
-                if self.board[y][x] != 0 {
-                    m |= 1u64 << (y * N + x);
-                }
-            }
-        }
-        m
+        debug_assert_eq!(self.size, N);
+        self.wide() as Mask
     }
 
     pub fn can_place(&self, piece: Piece, x: usize, y: usize) -> bool {
-        shape_mask(piece.shape, x, y).is_some_and(|s| s & self.mask() == 0)
+        piece.cells().iter().all(|&(dx, dy)| {
+            let (cx, cy) = (x + dx as usize, y + dy as usize);
+            cx < self.size && cy < self.size && self.board[cy][cx] == 0
+        })
+    }
+
+    pub fn fits(&self, piece: Piece) -> bool {
+        self.cells().any(|(x, y)| self.can_place(piece, x, y))
+    }
+
+    /// Bit `i` of the first value: row `i` is full. Same for columns in the second.
+    fn full(&self) -> (u16, u16) {
+        let mut full = (0, 0);
+        for i in 0..self.size {
+            full.0 |= u16::from((0..self.size).all(|j| self.board[i][j] != 0)) << i;
+            full.1 |= u16::from((0..self.size).all(|j| self.board[j][i] != 0)) << i;
+        }
+        full
     }
 
     /// Rows and columns that would be completed by dropping `piece` here.
-    pub fn preview(&self, piece: Piece, x: usize, y: usize) -> (u8, u8) {
-        match shape_mask(piece.shape, x, y) {
-            Some(s) if s & self.mask() == 0 => full_lines(self.mask() | s),
-            _ => (0, 0),
+    pub fn preview(&self, piece: Piece, x: usize, y: usize) -> (u16, u16) {
+        if !self.can_place(piece, x, y) {
+            return (0, 0);
         }
+        let mut after = self.clone();
+        for &(dx, dy) in piece.cells() {
+            after.board[y + dy as usize][x + dx as usize] = 1;
+        }
+        after.full()
     }
 
     /// The free place nearest to a piece held with its corner at `(x, y)`, in
@@ -349,8 +401,7 @@ impl Game {
     pub fn snap(&self, piece: Piece, x: f32, y: f32) -> Option<(usize, usize)> {
         const REACH: f32 = 0.85;
         let far = |c: &(usize, usize)| (c.0 as f32 - x).hypot(c.1 as f32 - y);
-        (0..N * N)
-            .map(|i| (i % N, i / N))
+        self.cells()
             .filter(|c| far(c) <= REACH && self.can_place(piece, c.0, c.1))
             .min_by(|a, b| far(a).total_cmp(&far(b)))
     }
@@ -361,33 +412,33 @@ impl Game {
             return None;
         }
         let mut placed = Vec::new();
-        for &(dx, dy) in piece.cells() {
+        for (i, &(dx, dy)) in piece.cells().iter().enumerate() {
             let (cx, cy) = (x + dx as usize, y + dy as usize);
-            self.board[cy][cx] = piece.color;
+            self.board[cy][cx] = piece.color + if piece.bomb == Some(i as u8) { BOMB } else { 0 };
             placed.push((cx, cy));
         }
         self.tray[slot] = None;
 
-        let (rows, cols) = full_lines(self.mask());
+        let (rows, cols) = self.full();
         let lines = rows.count_ones() + cols.count_ones();
-        let mut cleared = Vec::new();
-        for cy in 0..N {
-            for cx in 0..N {
-                if rows & (1 << cy) != 0 || cols & (1 << cx) != 0 {
-                    cleared.push((cx, cy, self.board[cy][cx]));
-                    self.board[cy][cx] = 0;
-                }
-            }
-        }
+        let done = |x: usize, y: usize| rows & (1 << y) != 0 || cols & (1 << x) != 0;
+        // A bomb in a finished line takes everything with it.
+        let bomb = self.cells().find(|&(x, y)| done(x, y) && self.board[y][x] & BOMB != 0);
+        let cleared = self.remove(|x, y| bomb.is_some() || done(x, y));
+        self.charge = (self.charge + lines).min(CHARGE);
+        self.cleared = self.cleared.saturating_add(lines);
 
         let mut gained = placed.len() as u32;
-        let perfect = lines > 0 && self.mask() == 0;
+        let perfect = lines > 0 && bomb.is_none() && self.wide() == 0;
         if lines > 0 {
             self.combo += 1;
             self.misses = 0;
             gained += 10 * lines * lines + 10 * (self.combo - 1) * lines;
             if perfect {
                 gained += 300;
+            }
+            if bomb.is_some() {
+                gained += 100;
             }
         } else {
             self.misses += 1;
@@ -409,23 +460,93 @@ impl Game {
             gained,
             perfect,
             dealt,
+            bomb,
         })
     }
 
+    /// Empties the chosen cells; returns those that were filled.
+    fn remove(&mut self, chosen: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize, u8)> {
+        let mut gone = Vec::new();
+        for (x, y) in self.cells() {
+            if self.board[y][x] != 0 && chosen(x, y) {
+                gone.push((x, y, color_of(self.board[y][x])));
+                self.board[y][x] = 0;
+            }
+        }
+        gone
+    }
+
+    pub fn can_salute(&self) -> bool {
+        self.charge >= CHARGE && self.wide() != 0
+    }
+
+    /// Spends the full charge on the fullest line; returns the removed cells.
+    pub fn salute(&mut self) -> Option<Vec<(usize, usize, u8)>> {
+        if !self.can_salute() {
+            return None;
+        }
+        // Rows, then columns: how full each is.
+        let n = self.size;
+        let on = |line: usize, x: usize, y: usize| if line < n { y == line } else { x == line - n };
+        let mut lines: Vec<usize> = (0..2 * n).collect();
+        lines.sort_by_key(|&l| {
+            std::cmp::Reverse(self.cells().filter(|&(x, y)| on(l, x, y) && self.board[y][x] != 0).count())
+        });
+        // On the classic board the waiting pieces must still be sure of their
+        // room. If no single line leaves that, several go, down to an empty board.
+        let shapes: Vec<usize> = self.tray.iter().flatten().map(|p| p.shape).collect();
+        let fine = |g: &Game| g.size != N || safe(g.mask(), &shapes);
+        let one = lines.iter().find_map(|&l| {
+            let mut g = self.clone();
+            let gone = g.remove(|x, y| on(l, x, y));
+            (!gone.is_empty() && fine(&g)).then_some((g, gone))
+        });
+        let (mut after, gone) = one.unwrap_or_else(|| {
+            let mut g = self.clone();
+            let mut gone = Vec::new();
+            for &l in &lines {
+                gone.extend(g.remove(|x, y| on(l, x, y)));
+                if fine(&g) {
+                    break;
+                }
+            }
+            (g, gone)
+        });
+        after.charge = 0;
+        after.misses = 0;
+        after.cleared = after.cleared.saturating_add(1);
+        after.score = after.score.saturating_add(10 + gone.len() as u32);
+        *self = after;
+        Some(gone)
+    }
+
+    /// No piece fits and no salute is left. Never on the classic board.
+    pub fn is_over(&self) -> bool {
+        !self.has_move() && !self.can_salute()
+    }
+
     pub fn has_move(&self) -> bool {
-        let m = self.mask();
-        self.tray.iter().flatten().any(|p| fits_anywhere(m, p.shape))
+        self.tray.iter().flatten().any(|&p| self.fits(p))
     }
 
     pub fn deal(&mut self) {
-        let board = self.mask();
-        let shapes = self.choose(board);
+        let shapes = if self.size == N {
+            self.choose(self.mask())
+        } else {
+            big::choose(self.wide(), &self.recent, &mut self.rng)
+        };
         let mut colors: [u8; COLORS as usize] = [1, 2, 3, 4, 5, 6];
         for (i, (slot, &shape)) in self.tray.iter_mut().zip(shapes.iter()).enumerate() {
             // Three different colors.
             let j = i + self.rng.below((colors.len() - i) as u32) as usize;
             colors.swap(i, j);
-            *slot = Some(Piece { shape, color: colors[i] });
+            *slot = Some(Piece { shape, color: colors[i], bomb: None });
+        }
+        // The large board has a bomb now and then, one at a time.
+        if self.size != N && self.rng.below(BOMBS) == 0 && !self.cells().any(|(x, y)| self.board[y][x] & BOMB != 0) {
+            let slot = self.rng.below(3) as usize;
+            let cell = self.rng.below(SHAPES[shapes[slot]].len() as u32) as u8;
+            self.tray[slot] = self.tray[slot].map(|p| Piece { bomb: Some(cell), ..p });
         }
         self.recent.extend(shapes);
         let extra = self.recent.len().saturating_sub(6);
@@ -525,70 +646,90 @@ impl Game {
     }
 
     pub fn serialize(&self) -> String {
-        let board: String = self
-            .board
-            .iter()
-            .flatten()
-            .map(|&c| char::from(b'0' + c))
-            .collect();
+        let digit = |c: u8| char::from_digit(c.into(), 16).unwrap_or('0');
+        let board: String = self.cells().map(|(x, y)| digit(self.board[y][x])).collect();
         let tray: Vec<String> = self
             .tray
             .iter()
             .map(|p| match p {
-                Some(p) => format!("{}:{}", p.shape, p.color),
+                Some(p) => match p.bomb {
+                    Some(cell) => format!("{}:{}:{cell}", p.shape, p.color),
+                    None => format!("{}:{}", p.shape, p.color),
+                },
                 None => "-".into(),
             })
             .collect();
         format!(
-            "{board};{};{};{};{};{}",
+            "{board};{};{};{};{};{};{};;{}",
             tray.join(","),
             self.score,
             self.combo,
             self.misses,
+            self.charge,
+            self.cleared,
             self.rng.0
         )
     }
 
     pub fn deserialize(s: &str) -> Option<Self> {
+        let mut game = Self::read(s)?;
+        // A tray saved by an older version may not be safe: deal it afresh,
+        // once, while loading.
+        let shapes: Vec<usize> = game.tray.iter().flatten().map(|p| p.shape).collect();
+        if game.size == N && !safe(game.mask(), &shapes) {
+            game.deal();
+        }
+        Some(game)
+    }
+
+    /// The same without looking at the tray, for positions to go back to.
+    pub fn read(s: &str) -> Option<Self> {
         let f: Vec<&str> = s.split(';').collect();
-        // Version 0.2 also stored two rescue counters before the random state.
-        if !matches!(f.len(), 6 | 8) || f[0].len() != N * N {
+        // Version 0.2 also stored two rescue counters before the random state;
+        // since 0.11 the charge, the lines and an empty field are there.
+        if !matches!(f.len(), 6 | 8 | 9) {
             return None;
         }
-        let mut board = [[0; N]; N];
-        for (i, b) in f[0].bytes().enumerate() {
-            let c = b.checked_sub(b'0').filter(|&c| c <= COLORS)?;
-            board[i / N][i % N] = c;
+        let size = [N, MAX].into_iter().find(|n| n * n == f[0].len())?;
+        let mut board = [[0; MAX]; MAX];
+        for (i, c) in f[0].chars().enumerate() {
+            let c = c.to_digit(16)? as u8;
+            if color_of(c) > COLORS || c == BOMB {
+                return None;
+            }
+            board[i / size][i % size] = c;
         }
+        let count = |i: usize| if f.len() == 9 { f[i].parse::<u32>().ok() } else { Some(0) };
         let mut tray = [None; 3];
         for (slot, item) in tray.iter_mut().zip(f[1].split(',')) {
             if item == "-" {
                 continue;
             }
             let (shape, color) = item.split_once(':')?;
+            let (color, bomb) = color.split_once(':').map_or((color, None), |(c, b)| (c, Some(b)));
             let shape: usize = shape.parse().ok().filter(|&s| s < SHAPES.len())?;
             let color: u8 = color.parse().ok().filter(|c| (1..=COLORS).contains(c))?;
-            *slot = Some(Piece { shape, color });
+            let bomb = match bomb {
+                Some(b) => Some(b.parse::<u8>().ok().filter(|&b| (b as usize) < SHAPES[shape].len())?),
+                None => None,
+            };
+            *slot = Some(Piece { shape, color, bomb });
         }
         if tray.iter().all(Option::is_none) {
             return None;
         }
-        let mut game = Game {
+        Some(Game {
+            size,
             board,
             tray,
             score: f[2].parse().ok()?,
             combo: f[3].parse().ok()?,
             misses: f[4].parse().ok()?,
+            charge: count(5)?.min(CHARGE),
+            cleared: count(6)?,
             rng: Rng(f[f.len() - 1].parse().ok()?),
             recent: Vec::new(),
-        };
-        // A tray saved by an older version may not be safe: deal it afresh,
-        // once, while loading.
-        let shapes: Vec<usize> = game.tray.iter().flatten().map(|p| p.shape).collect();
-        if !safe(game.mask(), &shapes) {
-            game.deal();
-        }
-        Some(game)
+        })
     }
 }
 
@@ -598,10 +739,10 @@ mod tests {
 
     #[test]
     fn full_row_is_cleared_and_scored() {
-        let mut g = Game::new(1);
-        g.board = [[0; N]; N];
-        g.board[0] = [1, 1, 1, 1, 1, 1, 1, 0];
-        g.tray = [Some(Piece { shape: 0, color: 2 }), None, None];
+        let mut g = Game::new(N, 1);
+        g.board = [[0; MAX]; MAX];
+        g.board[0][..7].fill(1);
+        g.tray = [Some(Piece { shape: 0, color: 2, bomb: None }), None, None];
         let mv = g.place(0, 7, 0).unwrap();
         assert_eq!(mv.lines, 1);
         assert_eq!(mv.cleared.len(), N);
@@ -611,9 +752,9 @@ mod tests {
 
     #[test]
     fn occupied_and_outside_are_rejected() {
-        let mut g = Game::new(1);
-        g.board = [[0; N]; N];
-        g.tray[0] = Some(Piece { shape: 1, color: 1 });
+        let mut g = Game::new(N, 1);
+        g.board = [[0; MAX]; MAX];
+        g.tray[0] = Some(Piece { shape: 1, color: 1, bomb: None });
         assert!(g.place(0, 7, 0).is_none());
         g.board[0][0] = 1;
         assert!(g.place(0, 0, 0).is_none());
@@ -621,9 +762,9 @@ mod tests {
 
     #[test]
     fn a_piece_snaps_to_the_nearest_free_place_within_reach() {
-        let mut g = Game::new(1);
-        g.board = [[0; N]; N];
-        let p = Piece { shape: 0, color: 1 };
+        let mut g = Game::new(N, 1);
+        g.board = [[0; MAX]; MAX];
+        let p = Piece { shape: 0, color: 1, bomb: None };
         assert_eq!(g.snap(p, 3.4, 2.1), Some((3, 2)));
         assert_eq!(g.snap(p, -0.6, 0.0), Some((0, 0)));
         assert_eq!(g.snap(p, -1.0, 0.0), None);
@@ -634,10 +775,10 @@ mod tests {
 
     #[test]
     fn every_fresh_deal_is_safe() {
-        let mut g = Game::new(7);
+        let mut g = Game::new(N, 7);
         let mut rng = Rng(99);
         for _ in 0..300 {
-            g.board = [[0; N]; N];
+            g.board = [[0; MAX]; MAX];
             for y in 0..N {
                 for x in 0..N {
                     if rng.below(100) < 60 {
@@ -658,7 +799,7 @@ mod tests {
     #[test]
     fn a_new_game_starts_empty_with_three_different_pieces() {
         for seed in 1..200 {
-            let g = Game::new(seed);
+            let g = Game::new(N, seed);
             assert_eq!(g.mask(), 0);
             let t: Vec<Piece> = g.tray.iter().flatten().copied().collect();
             for (a, b) in [(0, 1), (0, 2), (1, 2)] {
@@ -670,7 +811,7 @@ mod tests {
 
     #[test]
     fn save_round_trip() {
-        let g = Game::new(1234);
+        let g = Game::new(N, 1234);
         let back = Game::deserialize(&g.serialize()).unwrap();
         assert_eq!(back.tray, g.tray);
         assert_eq!(back.board, g.board);
@@ -696,7 +837,7 @@ mod tests {
     fn however_it_is_played_no_piece_is_ever_left_without_room() {
         let (mut trays, mut repeated, mut filled) = (0u32, 0u32, 0u32);
         for seed in 1..=40u64 {
-            let mut g = Game::new(seed);
+            let mut g = Game::new(N, seed);
             let mut rng = Rng(seed ^ 0xABCD);
             for _ in 0..1000 {
                 let mut options = Vec::new();
@@ -802,7 +943,7 @@ mod tests {
     fn rhythm(player: Player, games: u64, moves: u32) -> Stats {
         let mut st = Stats::default();
         for seed in 1..=games {
-            let mut g = Game::new(seed);
+            let mut g = Game::new(N, seed);
             let mut rng = Rng(seed ^ 0xABCD);
             for _ in 0..moves {
                 let tray: Vec<(usize, usize)> =
@@ -896,7 +1037,7 @@ mod tests {
         ];
         let mut offered = 0;
         for seed in 1..=100 {
-            let mut g = Game::new(seed);
+            let mut g = Game::new(N, seed);
             for (y, row) in ROWS.iter().enumerate() {
                 for (x, c) in row.bytes().enumerate() {
                     g.board[y][x] = u8::from(c == b'#');
@@ -915,7 +1056,7 @@ mod tests {
     fn big_clears_that_exist_are_offered() {
         let (mut exist, mut offered, mut slowest, mut filled, mut moves) = (0u32, 0u32, 0, 0, 0);
         for seed in 1..=20u64 {
-            let mut g = Game::new(seed);
+            let mut g = Game::new(N, seed);
             let mut rng = Rng(seed ^ 0x1234);
             for _ in 0..300 {
                 let m = g.mask();
@@ -989,7 +1130,7 @@ mod tests {
     fn recorded_boards_get_large_pieces_and_their_best_clear() {
         let (mut missed, mut cells, mut big, mut slowest) = (0, 0, 0, 0);
         for (i, &m) in RECORDED.iter().enumerate() {
-            let mut g = Game::new(i as u64 + 1);
+            let mut g = Game::new(N, i as u64 + 1);
             for y in 0..N {
                 for x in 0..N {
                     g.board[y][x] = (m >> (y * N + x) & 1) as u8;
@@ -1010,5 +1151,125 @@ mod tests {
         );
         assert!(missed <= 16 && big >= 33);
         assert!(cells * 10 >= RECORDED.len() * 115);
+    }
+
+    fn options(g: &Game) -> Vec<(usize, usize, usize)> {
+        let fits = |slot: usize| g.tray[slot].into_iter().flat_map(move |p| {
+            g.cells().filter(move |&(x, y)| g.can_place(p, x, y)).map(move |(x, y)| (slot, x, y))
+        });
+        (0..3).flat_map(fits).collect()
+    }
+
+    #[test]
+    fn a_salute_takes_one_line_and_leaves_room_for_every_piece() {
+        let (mut fired, mut several) = (0, 0);
+        for seed in 1..=60u64 {
+            let mut g = Game::new(N, seed);
+            let mut rng = Rng(seed ^ 0xF1FE);
+            for _ in 0..400 {
+                let c = options(&g);
+                let c = c[rng.below(c.len() as u32) as usize];
+                g.place(c.0, c.1, c.2).unwrap();
+                // Fired at any moment, also with one or two pieces left.
+                if rng.below(3) == 0 && g.mask() != 0 {
+                    g.charge = CHARGE;
+                    let (before, tray) = (g.mask().count_ones(), g.tray);
+                    let gone = g.salute().unwrap();
+                    assert_eq!(before - g.mask().count_ones(), gone.len() as u32);
+                    assert_eq!((g.charge, g.tray), (0, tray));
+                    fired += 1;
+                    several += u32::from(gone.len() > N);
+                }
+                for p in g.tray.iter().flatten() {
+                    assert!(g.fits(*p), "a piece has no room left");
+                }
+                let shapes: Vec<usize> = g.tray.iter().flatten().map(|p| p.shape).collect();
+                assert!(safe(g.mask(), &shapes));
+            }
+        }
+        println!("{fired} salutes, {several} took more than one line");
+        assert!(fired > 1000 && several * 50 < fired);
+    }
+
+    #[test]
+    fn lines_charge_the_salute() {
+        let mut g = Game::new(N, 1);
+        g.board[0][..7].fill(1);
+        g.charge = CHARGE - 1;
+        g.tray = [Some(Piece { shape: 0, color: 2, bomb: None }), None, None];
+        assert!(!g.can_salute() && g.salute().is_none());
+        g.place(0, 7, 0).unwrap();
+        assert_eq!((g.charge, g.cleared), (CHARGE, 1));
+        assert!(!g.can_salute()); // nothing on the board to remove
+    }
+
+    #[test]
+    fn a_bomb_in_a_finished_line_empties_the_large_board_and_keeps_the_score() {
+        let mut g = Game::new(MAX, 1);
+        g.score = 500;
+        g.board[0][..9].fill(1);
+        g.board[0][3] = 2 + BOMB;
+        g.board[7][7] = 4;
+        g.tray = [Some(Piece { shape: 0, color: 2, bomb: None }), None, None];
+        let back = Game::deserialize(&g.serialize()).unwrap();
+        assert_eq!((back.size, back.board, back.tray), (g.size, g.board, g.tray));
+        let mv = g.place(0, 9, 0).unwrap();
+        assert_eq!((mv.bomb, mv.cleared.len(), g.wide()), (Some((3, 0)), 11, 0));
+        assert!(g.score > 600);
+    }
+
+    #[test]
+    fn large_deals_are_fair_and_the_game_can_be_lost() {
+        let mut report = Vec::new();
+        for careful in [false, true] {
+            let (mut lengths, mut wipes, mut filled, mut moves, mut slowest, mut unlike) = (Vec::new(), 0, 0, 0, 0, 0);
+            let mut trays = 0;
+            for seed in 1..=30u64 {
+                let mut g = Game::new(MAX, seed);
+                let mut rng = Rng(seed ^ 0xB16);
+                let mut n = 0;
+                while !g.is_over() && n < 1500 {
+                    if !g.has_move() {
+                        g.salute().unwrap();
+                        continue;
+                    }
+                    let all = options(&g);
+                    let c = if careful {
+                        // Most lines, then the snuggest place, with slips.
+                        *all.iter().max_by_key(|c| {
+                            let p = g.tray[c.0].unwrap();
+                            let (r, k) = g.preview(p, c.1, c.2);
+                            let near = p.cells().iter().flat_map(|&(dx, dy)| {
+                                let (x, y) = (c.1 as i32 + dx as i32, c.2 as i32 + dy as i32);
+                                [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                            }).filter(|&(x, y)| {
+                                !(0..10).contains(&x) || !(0..10).contains(&y) || g.board[y as usize][x as usize] != 0
+                            }).count() as u32;
+                            (r.count_ones() + k.count_ones()) * 30 + near * 3 + c.1 as u32 % 3
+                        }).unwrap()
+                    } else {
+                        all[rng.below(all.len() as u32) as usize]
+                    };
+                    let start = std::time::Instant::now();
+                    let mv = g.place(c.0, c.1, c.2).unwrap();
+                    slowest = slowest.max(start.elapsed().as_millis());
+                    wipes += u32::from(mv.bomb.is_some());
+                    filled += g.wide().count_ones();
+                    (n, moves) = (n + 1, moves + 1);
+                    if mv.dealt {
+                        let t: Vec<usize> = g.tray.iter().flatten().map(|p| p.shape).collect();
+                        assert!(big::fair(g.wide(), &t));
+                        trays += 1;
+                        unlike += u32::from(t[0] != t[1] && t[0] != t[2] && t[1] != t[2]);
+                    }
+                }
+                lengths.push(n);
+            }
+            lengths.sort();
+            println!("large, careful {careful}: moves {} / {} / {}, {wipes} wipes, {} cells, {unlike} of {trays} trays unlike, slowest {slowest} ms",
+                lengths[0], lengths[15], lengths[29], filled / moves);
+            report.push(lengths[15]);
+        }
+        assert!(report[0] < 200 && report[1] > 2 * report[0]);
     }
 }

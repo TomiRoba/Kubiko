@@ -2,12 +2,13 @@
 
 use crate::audio::{Audio, TRACKS};
 use crate::draw::{alpha, Painter, View, MIN_H, THEMES, W};
-use crate::game::{Game, Move, Piece, Rng, N};
+use crate::game::{color_of, Game, Move, Piece, Rng, BOMB, CHARGE, MAX, N};
 use crate::i18n::{Text, LANGS};
 use crate::platform;
 use crate::record::Recorder;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Kept, Settings};
 use crate::splash;
+use crate::town::Town;
 use crate::update::{self, State, Updater};
 use macroquad::prelude::*;
 
@@ -28,6 +29,8 @@ enum Modal {
     News,
     /// A newer version is out.
     Update,
+    /// Nothing fits any more; only on the large board.
+    Over,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,6 +98,33 @@ struct Floater {
     t: f32,
 }
 
+/// The buttons beside the score.
+const SALUTE: Vec2 = Vec2::new(40.0, 98.0);
+const UNDO: Vec2 = Vec2::new(W - 40.0, 98.0);
+
+/// One board with its record and everything that can be taken back.
+struct Round {
+    game: Game,
+    in_progress: bool,
+    best: u32,
+    past: Vec<Game>,
+}
+
+impl Round {
+    fn new(kept: Kept, size: usize, seed: u64) -> Round {
+        Round {
+            in_progress: kept.game.is_some(),
+            game: kept.game.unwrap_or_else(|| Game::new(size, seed)),
+            best: kept.best,
+            past: kept.past,
+        }
+    }
+
+    fn saved(&self) -> settings::Round<'_> {
+        (self.best, self.in_progress.then_some(&self.game), &self.past)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     cell: f32,
@@ -104,9 +134,9 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(h: f32) -> Layout {
-        let cell = 46.0;
-        let side = cell * N as f32;
+    fn new(h: f32, size: usize) -> Layout {
+        let side = 368.0;
+        let cell = side / size as f32;
         let spare = (h - MIN_H).max(0.0);
         let board = Rect::new((W - side) / 2.0, 144.0 + spare * 0.4, side, side);
         Layout { cell, board, tray_y: board.y + side + 92.0 + spare * 0.2, slot_w: W / 3.0 }
@@ -138,9 +168,17 @@ pub struct App {
     painter: Painter,
     audio: Audio,
     settings: Settings,
-    game: Game,
-    in_progress: bool,
-    best: u32,
+    /// The board being played, and the other one waiting.
+    round: Round,
+    other: Round,
+    town: Town,
+    /// Blocks of the town, and how many of them the player has already seen.
+    bricks: u32,
+    seen_bricks: u32,
+    hour: u32,
+    /// Seconds with a full salute, and with no move left.
+    ready: f32,
+    stuck: f32,
     screen: Screen,
     modal: Modal,
     age: f32,
@@ -180,16 +218,26 @@ impl App {
         let stored = platform::load();
         let mut save = settings::parse(&stored, &platform::locale());
         let updated = !stored.is_empty() && save.seen != update::VERSION;
-        let in_progress = save.game.is_some();
+        let [small, large] = save.kept;
+        let mut round = Round::new(small, N, seed);
+        let mut other = Round::new(large, MAX, seed ^ 0xB16);
+        if save.large {
+            std::mem::swap(&mut round, &mut other);
+        }
         // A different tune greets the player at every start.
         save.settings.track = (save.settings.track + 1) % TRACKS;
         let mut app = App {
             painter: Painter::new(),
             audio: Audio::new(save.settings.music, save.settings.track).await,
-            game: save.game.unwrap_or_else(|| Game::new(seed)),
+            round,
+            other,
+            town: Town::new(),
+            bricks: save.bricks,
+            seen_bricks: save.bricks,
+            hour: platform::hour(),
+            ready: 0.0,
+            stuck: 0.0,
             settings: save.settings,
-            in_progress,
-            best: save.best,
             screen: Screen::Home,
             modal: Modal::None,
             age: 0.0,
@@ -223,7 +271,7 @@ impl App {
         if cfg!(any(target_os = "android", target_arch = "wasm32")) {
             platform::set_icon(app.settings.theme);
         }
-        app.recorder.log("open", env!("CARGO_PKG_VERSION"), &app.game);
+        app.recorder.log("open", env!("CARGO_PKG_VERSION"), &app.round.game);
         app.save();
         app
     }
@@ -245,8 +293,12 @@ impl App {
     }
 
     fn save(&self) {
-        let game = self.in_progress.then_some(&self.game);
-        platform::store(&settings::serialize(&self.settings, self.best, game));
+        let large = self.round.game.size != N;
+        let mut rounds = [self.round.saved(), self.other.saved()];
+        if large {
+            rounds.swap(0, 1);
+        }
+        platform::store(&settings::serialize(&self.settings, rounds, large, self.bricks));
     }
 
     fn buzz(&self, ms: u32) {
@@ -256,6 +308,11 @@ impl App {
     }
 
     fn goto(&mut self, screen: Screen) {
+        if screen == Screen::Play {
+            self.seen_bricks = self.bricks;
+            self.town.reset_view();
+        }
+        self.hour = platform::hour();
         self.screen = screen;
         self.screen_age = 0.0;
         self.modal = Modal::None;
@@ -283,15 +340,78 @@ impl App {
 
     fn start(&mut self, fresh: bool) {
         if fresh {
-            let seed = self.game.rng.next();
-            self.game = Game::new(seed);
+            let seed = self.round.game.rng.next();
+            self.round.game = Game::new(self.round.game.size, seed);
+            self.round.past.clear();
         }
-        self.in_progress = true;
-        self.recorder.log(if fresh { "new" } else { "resume" }, "", &self.game);
-        self.shown_score = self.game.score as f32;
+        self.ready = 0.0;
+        self.stuck = 0.0;
+        self.round.in_progress = true;
+        self.recorder.log(if fresh { "new" } else { "resume" }, "", &self.round.game);
+        self.shown_score = self.round.game.score as f32;
         self.deal_age = 0.0;
         self.clear_effects();
         self.goto(Screen::Play);
+    }
+
+    /// Takes the last move or salute back, as many times as there were moves.
+    fn undo(&mut self) {
+        let Some(before) = self.round.past.pop() else { return };
+        self.recorder.log("undo", "", &self.round.game);
+        let now = std::mem::replace(&mut self.round.game, before);
+        // The town gives back the blocks of the undone lines.
+        self.bricks = self.bricks.saturating_sub(now.cleared.saturating_sub(self.round.game.cleared));
+        self.clear_effects();
+        let game = &self.round.game;
+        self.pops.extend(
+            game.cells()
+                .filter(|&(x, y)| game.board[y][x] != 0 && now.board[y][x] == 0)
+                .map(|cell| Pop { cell, t: 0.0 }),
+        );
+        self.drag = None;
+        self.stuck = 0.0;
+        self.ready = 0.0;
+        self.modal = Modal::None;
+        self.audio.pick(self.settings.sounds);
+        self.buzz(10);
+        self.save();
+    }
+
+    /// Fires the salute: the fullest line goes, with a show.
+    fn salute(&mut self, l: &Layout) {
+        let before = self.round.game.clone();
+        let Some(gone) = self.round.game.salute() else { return };
+        self.recorder.log("salute", "", &before);
+        self.round.past.push(before);
+        self.bricks = self.bricks.saturating_add(1);
+        self.ready = 0.0;
+        self.audio.clear(5, self.settings.sounds);
+        self.buzz(60);
+        self.shake = 8.0;
+        for (i, &(x, y, color)) in gone.iter().enumerate() {
+            self.bursts.push(Burst { cell: (x, y), color, t: -0.12 - 0.035 * i as f32 });
+        }
+        let color = self.painter.theme.gold;
+        let mid = gone.iter().fold(Vec2::ZERO, |a, c| a + l.cell_center(c.0, c.1)) / gone.len() as f32;
+        // Sparks fly from the button to the line.
+        for i in 0..26 {
+            let way = mid - SALUTE + vec2(self.fx.below(240) as f32 - 120.0, self.fx.below(120) as f32 - 60.0);
+            self.particles.push(Particle {
+                pos: SALUTE,
+                vel: way * 1.5 - vec2(0.0, 200.0),
+                color: self.painter.theme.blocks[i % 6],
+                life: 0.7 + self.fx.below(40) as f32 / 100.0,
+                size: 7.0 + self.fx.below(6) as f32,
+                spin: i as f32,
+            });
+        }
+        self.confetti(50);
+        self.rings.push(Ring { pos: SALUTE, color, t: 0.0 });
+        self.rings.push(Ring { pos: mid, color, t: -0.15 });
+        self.flash = (0.2, color);
+        self.floaters.push(Floater { text: self.text().salute.into(), pos: mid, size: 46.0, color, t: -0.1 });
+        self.round.best = self.round.best.max(self.round.game.score);
+        self.save();
     }
 
     fn back(&mut self) {
@@ -302,6 +422,7 @@ impl App {
             }
             (_, Modal::Language | Modal::News) => self.open(Modal::Settings),
             (_, Modal::Update) => self.postpone(),
+            (_, Modal::Over) => self.goto(Screen::Home),
             (Screen::Play, _) => self.goto(Screen::Home),
             (Screen::Home, _) => {
                 if cfg!(any(target_os = "android", target_arch = "wasm32")) {
@@ -320,7 +441,7 @@ impl App {
         let dt = get_frame_time().min(0.05);
         if get_frame_time() > 0.05 && self.age > 1.0 {
             let ms = format!("{:.0}", get_frame_time() * 1000.0);
-            self.recorder.log("slow", &ms, &self.game);
+            self.recorder.log("slow", &ms, &self.round.game);
         }
         self.painter.view = View::current();
         self.painter.theme = &THEMES[self.settings.theme];
@@ -381,6 +502,11 @@ impl App {
                 }
                 self.update_effects(dt);
                 self.play_screen(p);
+                self.stuck = if self.round.game.is_over() { self.stuck + dt } else { 0.0 };
+                if self.stuck > 1.0 && self.modal == Modal::None {
+                    tap = None;
+                    self.open(Modal::Over);
+                }
             }
         }
         match self.modal {
@@ -389,6 +515,7 @@ impl App {
             Modal::Language => self.language_modal(p),
             Modal::News => self.news_modal(tap),
             Modal::Update => self.update_modal(tap),
+            Modal::Over => self.over_modal(tap),
         }
     }
 
@@ -463,27 +590,49 @@ impl App {
             let c = alpha(self.painter.theme.blocks[i % 6], 0.12);
             self.painter.tile(x, y, 24.0 + fi % 3.0 * 12.0, c, self.age * 0.2 + fi);
         }
-        self.logo(h * 0.24);
-        self.painter.text(t.tagline, W / 2.0, h * 0.24 + 62.0, 18.0, self.painter.theme.muted, 1.0, 360.0);
-        if self.best > 0 {
-            let line = format!("{}: {}", t.best, self.best);
-            self.painter.text(&line, W / 2.0, h * 0.43, 24.0, self.painter.theme.gold, 1.0, 340.0);
+        self.logo(h * 0.14);
+        let ground = h * 0.51;
+        let fresh = self.bricks.saturating_sub(self.seen_bricks);
+        self.town.draw(&self.painter, ground, self.bricks, fresh, self.hour, self.screen_age);
+        if self.bricks < 8 {
+            self.painter.text(t.town_hint, W / 2.0, ground - 90.0, 16.0, self.painter.theme.muted, 1.0, 360.0);
         }
-        let mut y = h * 0.52;
-        let age = self.screen_age;
-        if self.in_progress {
-            if self.button(Rect::new(80.0, y, 240.0, 64.0), t.resume, self.painter.theme.accent, age - 0.15, tap) {
-                self.start(false);
-                return;
+        if tap.is_some_and(|p| p.y > ground - 130.0 && p.y < ground + 22.0) {
+            *tap = None;
+            self.town.next(self.bricks);
+        }
+        let (th, age) = (self.painter.theme, self.screen_age);
+        // Which board to play, with its record.
+        let y = ground + 32.0;
+        for (i, size) in [N, MAX].into_iter().enumerate() {
+            let chosen = self.round.game.size == size;
+            let r = Rect::new(80.0 + 124.0 * i as f32, y, 116.0, 42.0);
+            let label = format!("{size}×{size}");
+            if self.button(r, &label, if chosen { th.gold } else { th.panel }, age - 0.08, tap) && !chosen {
+                std::mem::swap(&mut self.round, &mut self.other);
+                self.save();
             }
-            y += 82.0;
         }
-        let (label, color) = if self.in_progress { (t.new_game, self.painter.theme.panel) } else { (t.play, self.painter.theme.accent) };
-        if self.button(Rect::new(80.0, y, 240.0, 64.0), label, color, age - 0.22, tap) {
-            self.start(true);
+        if self.round.best > 0 {
+            let line = format!("{}: {}", t.best, self.round.best);
+            self.painter.text(&line, W / 2.0, y + 62.0, 19.0, th.gold, 1.0, 340.0);
+        }
+        let y = y + 82.0;
+        let main = Rect::new(80.0, y, 240.0, 64.0);
+        let resume = self.round.in_progress;
+        if self.button(main, if resume { t.resume } else { t.play }, th.accent, age - 0.15, tap) {
+            self.start(!resume);
             return;
         }
-        if self.button(Rect::new(80.0, y + 82.0, 240.0, 56.0), t.settings, self.painter.theme.panel, age - 0.29, tap) {
+        let mut settings = Rect::new(80.0, y + 80.0, 240.0, 54.0);
+        if resume {
+            settings = Rect::new(204.0, y + 80.0, 116.0, 54.0);
+            if self.button(Rect::new(80.0, y + 80.0, 116.0, 54.0), t.new_game, th.panel, age - 0.22, tap) {
+                self.start(true);
+                return;
+            }
+        }
+        if self.button(settings, t.settings, th.panel, age - 0.29, tap) {
             self.open(Modal::Settings);
         }
     }
@@ -497,12 +646,12 @@ impl App {
         let center = vec2(p.x, p.y - 40.0 - h as f32 * l.cell / 2.0);
         let gx = (center.x - w as f32 * l.cell / 2.0 - l.board.x) / l.cell;
         let gy = (center.y - h as f32 * l.cell / 2.0 - l.board.y) / l.cell;
-        let cell = self.game.snap(piece, gx, gy);
+        let cell = self.round.game.snap(piece, gx, gy);
         (center, cell)
     }
 
     fn play_input(&mut self, p: Vec2, pressed: bool, tap: &mut Option<Vec2>) {
-        let l = Layout::new(self.painter.view.h);
+        let l = Layout::new(self.painter.view.h, self.round.game.size);
         if self.gear(vec2(W - 40.0, 44.0), tap) {
             self.open(Modal::Settings);
             return;
@@ -513,10 +662,18 @@ impl App {
             self.goto(Screen::Home);
             return;
         }
+        if tap.is_some_and(|t| t.distance(UNDO) < 27.0) {
+            self.undo();
+            return;
+        }
+        if tap.is_some_and(|t| t.distance(SALUTE) < 27.0) {
+            self.salute(&l);
+            return;
+        }
         if pressed {
             for slot in 0..3 {
                 let area = Rect::new(slot as f32 * l.slot_w, l.tray_y - 75.0, l.slot_w, 160.0);
-                if area.contains(p) && self.game.tray[slot].is_some() {
+                if area.contains(p) && self.round.game.tray[slot].is_some() {
                     self.drag = Some(Drag { slot, lift: 0.0 });
                     self.returning = None;
                     self.audio.pick(self.settings.sounds);
@@ -526,7 +683,7 @@ impl App {
         }
         if self.drag.is_some() && !is_mouse_button_down(MouseButton::Left) {
             let Some(drag) = self.drag.take() else { return };
-            let Some(piece) = self.game.tray[drag.slot] else { return };
+            let Some(piece) = self.round.game.tray[drag.slot] else { return };
             let (center, cell) = self.drag_target(piece, p, &l);
             self.drop_piece(drag.slot, cell, center, &l);
         }
@@ -534,15 +691,20 @@ impl App {
 
     fn drop_piece(&mut self, slot: usize, cell: Option<(usize, usize)>, from: Vec2, l: &Layout) {
         match cell {
-            Some((x, y)) => self.recorder.log("move", &format!("{slot},{x},{y}"), &self.game),
+            Some((x, y)) => self.recorder.log("move", &format!("{slot},{x},{y}"), &self.round.game),
             None => {
                 // Where it was let go, in cells from the board's corner.
                 let at = (from - vec2(l.board.x, l.board.y)) / l.cell;
-                self.recorder.log("miss", &format!("{slot},{:.1},{:.1}", at.x, at.y), &self.game);
+                self.recorder.log("miss", &format!("{slot},{:.1},{:.1}", at.x, at.y), &self.round.game);
             }
         }
-        match cell.and_then(|(x, y)| self.game.place(slot, x, y)) {
-            Some(mv) => self.on_move(mv, l),
+        let before = self.round.game.clone();
+        match cell.and_then(|(x, y)| self.round.game.place(slot, x, y)) {
+            Some(mv) => {
+                self.round.past.push(before);
+                self.bricks = self.bricks.saturating_add(mv.lines);
+                self.on_move(mv, l)
+            }
             None => self.returning = Some(Return { slot, from, t: 0.0 }),
         }
     }
@@ -552,7 +714,7 @@ impl App {
         for &cell in &mv.placed {
             self.pops.push(Pop { cell, t: 0.0 });
         }
-        let origin = mv.placed[0];
+        let origin = mv.bomb.unwrap_or(mv.placed[0]);
         let at = mv
             .placed
             .iter()
@@ -580,8 +742,10 @@ impl App {
             let mid = vec2(W / 2.0, l.board.y + l.board.h / 2.0);
             let t = self.text();
             // Three or more lines at once are a show of their own.
-            let massive = mv.lines >= 3;
-            if mv.combo > 1 || massive {
+            let massive = mv.lines >= 3 && mv.bomb.is_none();
+            if let Some((x, y)) = mv.bomb {
+                self.wipeout(l.cell_center(x, y), mid);
+            } else if mv.combo > 1 || massive {
                 let level = tier(mv.combo).max(if massive { mv.lines as usize } else { 0 }).min(4);
                 let color = self.tier_color(level);
                 self.floaters.push(Floater {
@@ -620,8 +784,22 @@ impl App {
         if mv.dealt {
             self.deal_age = 0.0;
         }
-        self.best = self.best.max(self.game.score);
+        self.round.best = self.round.best.max(self.round.game.score);
         self.save();
+    }
+
+    /// The bomb went off: everything flies away from it.
+    fn wipeout(&mut self, from: Vec2, mid: Vec2) {
+        let th = self.painter.theme;
+        for i in 0..5 {
+            self.rings.push(Ring { pos: from, color: th.blocks[i], t: -0.08 * i as f32 });
+        }
+        self.flash = (0.5, WHITE);
+        self.confetti(80);
+        self.shake = 18.0;
+        self.buzz(120);
+        let text = self.text().wipe.into();
+        self.floaters.push(Floater { text, pos: mid, size: 50.0, color: th.gold, t: -0.1 });
     }
 
     fn tier_color(&self, level: usize) -> Color {
@@ -654,7 +832,7 @@ impl App {
     }
 
     fn update_effects(&mut self, dt: f32) {
-        let l = Layout::new(self.painter.view.h);
+        let l = Layout::new(self.painter.view.h, self.round.game.size);
         for p in &mut self.pops {
             p.t += dt;
         }
@@ -670,7 +848,7 @@ impl App {
         }
         self.bursts.retain(|b| b.t < 0.28);
         for ((x, y), color) in born {
-            for _ in 0..3 + tier(self.game.combo) {
+            for _ in 0..3 + tier(self.round.game.combo) {
                 if self.particles.len() >= 600 {
                     break;
                 }
@@ -711,8 +889,11 @@ impl App {
         if let Some(d) = &mut self.drag {
             d.lift = (d.lift + dt / 0.1).min(1.0);
         }
+        if self.round.game.can_salute() {
+            self.ready += dt;
+        }
         self.shake *= (-9.0 * dt).exp();
-        let target = self.game.score as f32;
+        let target = self.round.game.score as f32;
         self.shown_score += (target - self.shown_score) * (1.0 - (-10.0 * dt).exp());
         if (target - self.shown_score).abs() < 0.6 {
             self.shown_score = target;
@@ -722,21 +903,73 @@ impl App {
     fn piece(&self, piece: Piece, center: Vec2, cell: f32, color: Color) {
         let (w, h) = piece.size();
         let origin = center - vec2(w as f32, h as f32) * cell / 2.0;
-        for &(x, y) in piece.cells() {
-            self.painter.tile(
-                origin.x + (x as f32 + 0.5) * cell,
-                origin.y + (y as f32 + 0.5) * cell,
-                cell * 0.96,
-                color,
-                0.0,
-            );
+        for (i, &(x, y)) in piece.cells().iter().enumerate() {
+            let c = origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * cell;
+            self.painter.tile(c.x, c.y, cell * 0.96, color, 0.0);
+            if piece.bomb == Some(i as u8) {
+                self.bomb(c, cell, color.a);
+            }
         }
+    }
+
+    /// A round bomb with a burning fuse, on top of a block.
+    fn bomb(&self, c: Vec2, cell: f32, a: f32) {
+        let pa = &self.painter;
+        let body = c + vec2(-0.03, 0.06) * cell;
+        let (tip, dark) = (c + vec2(0.24, -0.26) * cell, Color::new(0.09, 0.07, 0.16, a));
+        pa.line(body, tip, cell * 0.09, dark);
+        pa.circle(body.x, body.y, cell * 0.27, dark);
+        pa.circle(body.x - cell * 0.09, body.y - cell * 0.1, cell * 0.06, Color::new(1.0, 1.0, 1.0, 0.75 * a));
+        let spark = cell * (0.1 + 0.035 * (self.age * 11.0).sin());
+        pa.circle(tip.x, tip.y, spark * 1.7, Color::new(1.0, 0.75, 0.3, 0.35 * a));
+        pa.circle(tip.x, tip.y, spark, Color::new(1.0, 0.88, 0.45, a));
+    }
+
+    /// The two round buttons beside the score.
+    fn tools(&self) {
+        const SEGMENTS: usize = 40;
+        let (pa, th) = (&self.painter, self.painter.theme);
+        let arc = |c: Vec2, r: f32, from: f32, to: f32, width: f32, color: Color| {
+            let at = |i: usize| {
+                let a = from + (to - from) * i as f32 / SEGMENTS as f32;
+                c + vec2(a.cos(), a.sin()) * r
+            };
+            for i in 0..SEGMENTS {
+                pa.line(at(i), at(i + 1), width, color);
+            }
+        };
+        let full = self.round.game.charge >= CHARGE;
+        let beat = if full { 1.0 + 0.05 * (self.age * 6.0).sin() } else { 1.0 };
+        if full {
+            pa.circle(SALUTE.x, SALUTE.y, 25.0 * beat + 3.0, alpha(th.gold, 0.25));
+        }
+        pa.circle(SALUTE.x, SALUTE.y, 22.0 * beat, if full { th.gold } else { th.panel });
+        if !full {
+            let share = self.round.game.charge as f32 / CHARGE as f32;
+            arc(SALUTE, 19.0, 0.0, std::f32::consts::TAU, 4.0, th.well);
+            let from = -std::f32::consts::FRAC_PI_2;
+            arc(SALUTE, 19.0, from, from + std::f32::consts::TAU * share, 4.0, th.gold);
+        }
+        // A star of sparks.
+        let ink = if full { th.on_accent } else { th.muted };
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4 + if full { self.age * 0.6 } else { 0.0 };
+            let d = vec2(a.cos(), a.sin());
+            let out = if i % 2 == 0 { 12.0 } else { 9.0 };
+            pa.line(SALUTE + d * 4.0, SALUTE + d * out, 2.6, ink);
+        }
+        // An arrow turning back.
+        let ink = if self.round.past.is_empty() { alpha(th.muted, 0.45) } else { th.text };
+        pa.circle(UNDO.x, UNDO.y, 22.0, th.panel);
+        arc(UNDO + vec2(0.0, 1.0), 9.0, -2.5, 2.3, 3.4, ink);
+        let tip = UNDO + vec2(-7.5, -4.5);
+        pa.triangle(tip + vec2(-5.5, -5.5), tip + vec2(6.0, 1.5), tip + vec2(-5.0, 6.5), ink);
     }
 
     fn play_screen(&mut self, p: Vec2) {
         let h = self.painter.view.h;
         let t = self.text();
-        let mut l = Layout::new(h);
+        let mut l = Layout::new(h, self.round.game.size);
         let pa = &self.painter;
 
         // Header.
@@ -747,16 +980,17 @@ impl App {
         // The tap on the gear is handled with the rest of the input.
         self.gear(vec2(W - 40.0, 44.0), &mut None);
         pa.text(t.score, W / 2.0, 26.0, 15.0, self.painter.theme.muted, 1.0, 180.0);
-        let pulse = 1.0 + ((self.game.score as f32 - self.shown_score) / 200.0).min(0.2);
+        let pulse = 1.0 + ((self.round.game.score as f32 - self.shown_score) / 200.0).min(0.2);
         pa.text(&format!("{:.0}", self.shown_score), W / 2.0, 62.0, 42.0, self.painter.theme.text, pulse, 220.0);
-        pa.text(&format!("{}: {}", t.best, self.best), W / 2.0, 100.0, 16.0, self.painter.theme.gold, 1.0, 240.0);
+        pa.text(&format!("{}: {}", t.best, self.round.best), W / 2.0, 100.0, 16.0, self.painter.theme.gold, 1.0, 240.0);
+        self.tools();
         // Board.
         if self.shake > 0.3 {
             l.board.x += (self.age * 71.0).sin() * self.shake;
             l.board.y += (self.age * 57.0).cos() * self.shake;
         }
         let b = l.board;
-        let level = tier(self.game.combo);
+        let level = tier(self.round.game.combo);
         if level > 0 {
             let color = self.tier_color(level);
             let pulse = 0.75 + 0.25 * (self.age * (3.0 + level as f32 * 2.0)).sin();
@@ -772,35 +1006,37 @@ impl App {
         let dragged = self
             .drag
             .as_ref()
-            .and_then(|d| self.game.tray[d.slot].map(|piece| (d.slot, d.lift, piece)));
+            .and_then(|d| self.round.game.tray[d.slot].map(|piece| (d.slot, d.lift, piece)));
         let target = dragged.and_then(|(_, _, piece)| {
             let (_, cell) = self.drag_target(piece, p, &l);
             cell.map(|(x, y)| (piece, x, y))
         });
-        let (rows, cols) = target.map_or((0, 0), |(piece, x, y)| self.game.preview(piece, x, y));
+        let (rows, cols) = target.map_or((0, 0), |(piece, x, y)| self.round.game.preview(piece, x, y));
 
-        for y in 0..N {
-            for x in 0..N {
-                let c = l.cell_center(x, y);
-                let s = l.cell - 4.0;
-                pa.rrect(Rect::new(c.x - s / 2.0, c.y - s / 2.0, s, s), 9.0, self.painter.theme.cell);
-                let color = self.game.board[y][x];
-                if color == 0 {
-                    continue;
+        for (x, y) in self.round.game.cells() {
+            let c = l.cell_center(x, y);
+            let s = l.cell - 4.0;
+            pa.rrect(Rect::new(c.x - s / 2.0, c.y - s / 2.0, s, s), l.cell * 0.2, self.painter.theme.cell);
+            let filled = self.round.game.board[y][x];
+            let color = color_of(filled);
+            if color == 0 {
+                continue;
+            }
+            let mut tint = self.painter.theme.blocks[color as usize - 1];
+            let mut size = l.cell * 0.96;
+            // Lines about to be completed light up in the dragged color.
+            if rows & (1 << y) != 0 || cols & (1 << x) != 0 {
+                if let Some((piece, _, _)) = target {
+                    tint = self.painter.theme.blocks[piece.color as usize - 1];
+                    size *= 1.0 + 0.04 * (self.age * 14.0).sin();
                 }
-                let mut tint = self.painter.theme.blocks[color as usize - 1];
-                let mut size = l.cell * 0.96;
-                // Lines about to be completed light up in the dragged color.
-                if rows & (1 << y) != 0 || cols & (1 << x) != 0 {
-                    if let Some((piece, _, _)) = target {
-                        tint = self.painter.theme.blocks[piece.color as usize - 1];
-                        size *= 1.0 + 0.04 * (self.age * 14.0).sin();
-                    }
-                }
-                if let Some(pop) = self.pops.iter().find(|pp| pp.cell == (x, y)) {
-                    size *= 0.7 + 0.3 * ease_back(pop.t / 0.25);
-                }
-                pa.tile(c.x, c.y, size, tint, 0.0);
+            }
+            if let Some(pop) = self.pops.iter().find(|pp| pp.cell == (x, y)) {
+                size *= 0.7 + 0.3 * ease_back(pop.t / 0.25);
+            }
+            pa.tile(c.x, c.y, size, tint, 0.0);
+            if filled & BOMB != 0 {
+                self.bomb(c, size, 1.0);
             }
         }
         // Ghost of the drop position.
@@ -827,7 +1063,7 @@ impl App {
 
         // Tray.
         for slot in 0..3 {
-            let Some(piece) = self.game.tray[slot] else { continue };
+            let Some(piece) = self.round.game.tray[slot] else { continue };
             if dragged.is_some_and(|d| d.0 == slot) {
                 continue;
             }
@@ -841,13 +1077,23 @@ impl App {
                 center = r.from.lerp(center, e);
                 size = l.cell + (small - l.cell) * e;
             }
-            let fits = crate::game::fits_anywhere(self.game.mask(), piece.shape);
+            let fits = self.round.game.fits(piece);
             let color = alpha(self.painter.theme.blocks[piece.color as usize - 1], if fits { 1.0 } else { 0.35 });
             self.piece(piece, center, size, color);
         }
-        if self.game.score == 0 && self.drag.is_none() {
+        let bomb = self.round.game.tray.iter().flatten().any(|p| p.bomb.is_some());
+        let hint = if self.round.game.score == 0 {
+            t.hint
+        } else if self.round.game.can_salute() && self.ready < 8.0 {
+            t.salute_hint
+        } else if bomb {
+            t.bomb_hint
+        } else {
+            ""
+        };
+        if !hint.is_empty() && self.drag.is_none() {
             let a = 0.6 + 0.4 * (self.age * 3.0).sin();
-            pa.text(t.hint, W / 2.0, l.tray_y + 92.0, 15.0, alpha(self.painter.theme.muted, a), 1.0, 370.0);
+            pa.text(hint, W / 2.0, l.tray_y + 92.0, 15.0, alpha(self.painter.theme.muted, a), 1.0, 370.0);
         }
 
         for part in &self.particles {
@@ -1069,6 +1315,29 @@ impl App {
             y += LINE;
         }
         top + 112.0 + body
+    }
+
+    /// The large board is full. The last move can always be taken back.
+    fn over_modal(&mut self, tap: Option<Vec2>) {
+        let mut tap = tap.filter(|_| self.modal_age > 0.0);
+        let (t, th, age) = (self.text(), self.painter.theme, self.modal_age);
+        let k = ease_out(age / 0.25);
+        self.painter.dim(0.6 * k);
+        let top = self.painter.view.h / 2.0 - 180.0 + (1.0 - k) * 60.0;
+        self.painter.rrect(Rect::new(30.0, top, 340.0, 330.0), 26.0, th.panel);
+        self.painter.text(t.no_moves, W / 2.0, top + 42.0, 26.0, th.text, 1.0, 300.0);
+        self.painter.text(&self.round.game.score.to_string(), W / 2.0, top + 98.0, 52.0, th.gold, 1.0, 300.0);
+        let best = format!("{}: {}", t.best, self.round.best);
+        self.painter.text(&best, W / 2.0, top + 142.0, 17.0, th.muted, 1.0, 300.0);
+        if !self.round.past.is_empty()
+            && self.button(Rect::new(70.0, top + 172.0, 260.0, 60.0), t.undo, th.accent, age - 0.1, &mut tap)
+        {
+            self.undo();
+            return;
+        }
+        if self.button(Rect::new(70.0, top + 248.0, 260.0, 56.0), t.new_game, th.well, age - 0.16, &mut tap) {
+            self.start(true);
+        }
     }
 
     fn news_modal(&mut self, tap: Option<Vec2>) {

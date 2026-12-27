@@ -421,6 +421,10 @@ public class GameActivity extends Activity {
         return getFilesDir().getAbsolutePath();
     }
 
+    public String hour() {
+        return String.valueOf(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY));
+    }
+
     public String localeCode() {
         return Locale.getDefault().toString();
     }
