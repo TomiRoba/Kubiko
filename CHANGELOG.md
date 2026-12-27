@@ -2,6 +2,10 @@
 
 Строки вида `- по-русски / in English`: игра показывает их в окне «Что нового».
 
+## 0.11.1
+- Новая заставка: фигура встаёт на место, поле испаряется, а из искр собирается логотип / A new start animation: the piece lands, the board evaporates and its sparks become the logo
+- Новая иконка с испаряющимся полем для каждой темы / A new icon with an evaporating board for every theme
+
 ## 0.11.0
 - Поле 10×10: здесь уже можно проиграть, но невозможных фигур не бывает / A 10×10 board: here you can lose, but never because of an impossible piece
 - Бомба на поле 10×10: очистите её ряд, и снесёт всё поле, а счёт останется / A bomb on the 10×10 board: clear its line and the whole board goes, the score stays
